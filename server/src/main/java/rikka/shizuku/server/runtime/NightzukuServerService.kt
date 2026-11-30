@@ -52,8 +52,8 @@ open class NightzukuServerService :
 
     protected open fun createNightEndpoint(): NightServiceEndpoint = NightServiceEndpoint(this)
 
-    override fun enforceCallingPermission(func: String, callingUid: Int, callingPid: Int) {
-        super<Service>.enforceCallingPermission(func, callingUid, callingPid)
+    override fun enforceCallingPermission(func: String, callingUid: Int, rawCallingPid: Int) {
+        super<Service>.enforceCallingPermission(func, callingUid, rawCallingPid)
     }
 
     override val serverPolicy: ServerPolicy? by lazy {

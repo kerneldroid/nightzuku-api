@@ -170,6 +170,9 @@ open class NightServiceEndpoint(
         }
     }
 
+    private fun requireReply(reply: Parcel?, code: Int): Parcel =
+        reply ?: throw IllegalArgumentException("Reply parcel is required for synchronous transaction $code")
+
     @Throws(RemoteException::class)
     public override fun onTransact(code: Int, data: Parcel, reply: Parcel?, flags: Int): Boolean {
         when (code) {
@@ -179,7 +182,7 @@ open class NightServiceEndpoint(
             }
             NightProtocol.TRANSACTION_ATTACH -> {
                 data.enforceInterface(NightProtocol.DESCRIPTOR)
-                handleAttach(data, reply!!)
+                handleAttach(data, requireReply(reply, code))
                 return true
             }
             NightProtocol.TRANSACTION_TRANSACT_REMOTE -> {
@@ -189,12 +192,12 @@ open class NightServiceEndpoint(
             }
             NightProtocol.TRANSACTION_EXEC_FAST -> {
                 data.enforceInterface(NightProtocol.DESCRIPTOR)
-                handleExecFast(data, reply!!)
+                handleExecFast(data, requireReply(reply, code))
                 return true
             }
             NightProtocol.TRANSACTION_EXEC_FAST_FD -> {
                 data.enforceInterface(NightProtocol.DESCRIPTOR)
-                handleExecFastFd(data, reply!!)
+                handleExecFastFd(data, requireReply(reply, code))
                 return true
             }
             NightProtocol.TRANSACTION_EXEC_ASYNC -> {
@@ -214,7 +217,7 @@ open class NightServiceEndpoint(
             }
             NightProtocol.TRANSACTION_CHECK_PERMISSION -> {
                 data.enforceInterface(NightProtocol.DESCRIPTOR)
-                handleCheckPermission(reply!!)
+                handleCheckPermission(requireReply(reply, code))
                 return true
             }
             NightProtocol.TRANSACTION_REQUEST_PERMISSION -> {
@@ -248,8 +251,8 @@ open class NightServiceEndpoint(
                 } catch (t: Throwable) {
                     throw IllegalStateException(t.message)
                 }
-                reply!!.writeNoException()
-                reply.writeString(value)
+                requireReply(reply, code).writeNoException()
+                requireReply(reply, code).writeString(value)
                 return true
             }
             NightProtocol.TRANSACTION_SET_SYSTEM_PROPERTY -> {
@@ -272,7 +275,7 @@ open class NightServiceEndpoint(
                 } catch (t: Throwable) {
                     throw IllegalStateException(t.message)
                 }
-                reply!!.writeNoException()
+                requireReply(reply, code).writeNoException()
                 return true
             }
             NightProtocol.TRANSACTION_CLAIM_USER_SERVICE -> {
@@ -285,8 +288,8 @@ open class NightServiceEndpoint(
                 }
                 val claimed = token != null &&
                     service.userServiceManager.claimUserServiceLaunch(token, callingPid)
-                reply!!.writeNoException()
-                reply.writeInt(if (claimed) 1 else 0)
+                requireReply(reply, code).writeNoException()
+                requireReply(reply, code).writeInt(if (claimed) 1 else 0)
                 return true
             }
             NightProtocol.TRANSACTION_GET_UID_CAPABILITIES -> {
@@ -299,8 +302,8 @@ open class NightServiceEndpoint(
                     service.configManager.isAccessPaused(),
                     service.clientManager.isOneTimeAccessGranted(targetUid)
                 )
-                reply!!.writeNoException()
-                reply.writeInt(caps)
+                requireReply(reply, code).writeNoException()
+                requireReply(reply, code).writeInt(caps)
                 return true
             }
             NightProtocol.TRANSACTION_SET_UID_CAPABILITIES -> {
@@ -311,14 +314,14 @@ open class NightServiceEndpoint(
                 val packages = packagesForUid(targetUid).toMutableList()
                 service.configManager.update(targetUid, packages, NightProtocol.MASK_CAPABILITIES, caps)
                 service.notifyCapabilitiesUpdated(targetUid)
-                reply!!.writeNoException()
+                requireReply(reply, code).writeNoException()
                 return true
             }
             NightProtocol.TRANSACTION_GET_ACCESS_PAUSED -> {
                 data.enforceInterface(NightProtocol.DESCRIPTOR)
                 service.enforceManagerPermission("getAccessPaused")
-                reply!!.writeNoException()
-                reply.writeInt(if (service.configManager.isAccessPaused()) 1 else 0)
+                requireReply(reply, code).writeNoException()
+                requireReply(reply, code).writeInt(if (service.configManager.isAccessPaused()) 1 else 0)
                 return true
             }
             NightProtocol.TRANSACTION_SET_ACCESS_PAUSED -> {
@@ -326,7 +329,7 @@ open class NightServiceEndpoint(
                 service.enforceManagerPermission("setAccessPaused")
                 val paused = data.readInt() != 0
                 service.setAccessPaused(paused)
-                reply!!.writeNoException()
+                requireReply(reply, code).writeNoException()
                 return true
             }
             NightProtocol.TRANSACTION_GET_SERVER_DIAGNOSTICS -> {
@@ -346,8 +349,8 @@ open class NightServiceEndpoint(
                     putInt(NightProtocol.DIAG_KEY_SAFE_INLINE_ARG_BYTES, NightProtocol.EXEC_INLINE_PARCEL_THRESHOLD_BYTES)
                     putString(NightProtocol.DIAG_KEY_EXTENDED_CMDLINE_TRANSPORT, "fd-pipe-v1")
                 }
-                reply!!.writeNoException()
-                reply.writeBundle(diagnostics)
+                requireReply(reply, code).writeNoException()
+                requireReply(reply, code).writeBundle(diagnostics)
                 return true
             }
             NightProtocol.TRANSACTION_ADD_USER_SERVICE -> {
@@ -356,8 +359,8 @@ open class NightServiceEndpoint(
                 val conn = IShizukuServiceConnection.Stub.asInterface(connBinder)
                 val options = data.readBundle(Bundle::class.java.classLoader) ?: Bundle()
                 val res = service.addUserService(conn, options)
-                reply!!.writeNoException()
-                reply.writeInt(res)
+                requireReply(reply, code).writeNoException()
+                requireReply(reply, code).writeInt(res)
                 return true
             }
             NightProtocol.TRANSACTION_REMOVE_USER_SERVICE -> {
@@ -366,8 +369,8 @@ open class NightServiceEndpoint(
                 val conn = IShizukuServiceConnection.Stub.asInterface(connBinder)
                 val options = data.readBundle(Bundle::class.java.classLoader) ?: Bundle()
                 val res = service.removeUserService(conn, options)
-                reply!!.writeNoException()
-                reply.writeInt(res)
+                requireReply(reply, code).writeNoException()
+                requireReply(reply, code).writeInt(res)
                 return true
             }
             NightProtocol.TRANSACTION_NEW_PROCESS -> {
@@ -378,14 +381,14 @@ open class NightServiceEndpoint(
                 }
                 val env = data.createStringArray()
                 val dir = data.readString()
-                replyNewProcess(cmd, env, dir, reply!!)
+                replyNewProcess(cmd, env, dir, requireReply(reply, code))
                 return true
             }
             NightProtocol.TRANSACTION_NEW_PROCESS_FD -> {
                 data.enforceInterface(NightProtocol.DESCRIPTOR)
                 val pfd = ParcelFileDescriptor.CREATOR.createFromParcel(data)
                 val decoded = LargeExecCodec.decodeFromParcelFileDescriptor(pfd)
-                replyNewProcess(decoded.cmd, decoded.env, decoded.dir, reply!!)
+                replyNewProcess(decoded.cmd, decoded.env, decoded.dir, requireReply(reply, code))
                 return true
             }
         }

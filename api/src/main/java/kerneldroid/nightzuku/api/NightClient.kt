@@ -313,8 +313,9 @@ object NightClient {
                         return
                     }
                 } else {
+                    val sid = nextSessionId.getAndIncrement()
                     val newSession = NightSession(
-                        sessionId = nextSessionId.getAndIncrement(),
+                        sessionId = sid,
                         binder = newBinder,
                         serverUid = -1,
                         serverVersion = NightProtocol.PROTOCOL_VERSION,
@@ -324,6 +325,17 @@ object NightClient {
                         capabilities = 0
                     )
                     session.set(newSession)
+                    val connDiag = NightDiagnostics.Connected(
+                        sessionId = sid,
+                        serverUid = -1,
+                        serverVersion = NightProtocol.PROTOCOL_VERSION,
+                        serverMinVersion = NightProtocol.MIN_PROTOCOL_VERSION,
+                        seContext = null,
+                        capabilities = 0
+                    )
+                    diagnostics.set(connDiag)
+                    updatedDiagnostics = connDiag
+                    shouldDispatchReceived = true
                 }
             }
         }
@@ -399,7 +411,7 @@ object NightClient {
             if (pingBinder()) return true
         }
 
-        return pingBinder()
+        return pingBinder() || Shizuku.pingBinder()
     }
 
     private fun ownsAuthority(context: Context, authority: String): Boolean {
@@ -556,8 +568,11 @@ object NightClient {
     @JvmStatic
     fun checkSelfPermission(): Int {
         val currentSession = session.get() ?: return PackageManager.PERMISSION_DENIED
-        if (currentSession.permissionGranted) return PackageManager.PERMISSION_GRANTED
         val currentBinder = currentSession.binder
+        if (!currentBinder.pingBinder()) {
+            return PackageManager.PERMISSION_DENIED
+        }
+        if (currentSession.permissionGranted) return PackageManager.PERMISSION_GRANTED
         val data = Parcel.obtain()
         val reply = Parcel.obtain()
         return try {
@@ -893,6 +908,9 @@ object NightClient {
         val current = session.get()?.binder
         if (current != null && current.pingBinder()) {
             if (remove) {
+                val connection = ShizukuServiceConnections.get(args)
+                connection.clearConnections()
+                ShizukuServiceConnections.remove(connection)
                 val data = Parcel.obtain()
                 val reply = Parcel.obtain()
                 try {

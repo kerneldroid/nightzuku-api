@@ -51,11 +51,13 @@ object LargeExecCodec {
     fun estimateCommandBytes(cmd: Array<String>, env: Array<String>?, dir: String?): Int {
         var total = 24
         for (s in cmd) {
-            total += 4 + s.toByteArray(StandardCharsets.UTF_8).size
+            val safe = s as String? ?: ""
+            total += 4 + safe.toByteArray(StandardCharsets.UTF_8).size
         }
         if (env != null) {
             for (s in env) {
-                total += 4 + s.toByteArray(StandardCharsets.UTF_8).size
+                val safe = s as String? ?: ""
+                total += 4 + safe.toByteArray(StandardCharsets.UTF_8).size
             }
         }
         if (dir != null) {
@@ -72,6 +74,18 @@ object LargeExecCodec {
         }
         if (cmd.size > MAX_ARRAY_ITEMS || (env != null && env.size > MAX_ARRAY_ITEMS)) {
             throw IOException("Command/env array exceeds maximum item count ($MAX_ARRAY_ITEMS)")
+        }
+        for (item in cmd) {
+            if ((item as String?) == null) {
+                throw IOException("Command array must not contain null entries")
+            }
+        }
+        if (env != null) {
+            for (item in env) {
+                if ((item as String?) == null) {
+                    throw IOException("Environment array must not contain null entries")
+                }
+            }
         }
         val estimated = estimateCommandBytes(cmd, env, dir)
         if (estimated > NightProtocol.EXEC_MAX_CMDLINE_BYTES) {
@@ -192,6 +206,11 @@ object LargeExecCodec {
         if (count < 0 || count > MAX_ARRAY_ITEMS) {
             throw IOException("Invalid string array count: $count")
         }
+        val headerBytes = count.toLong() * 4L
+        if (headerBytes > budget[0]) {
+            throw IOException("String array header ($headerBytes bytes) exceeds remaining budget (${budget[0]})")
+        }
+        budget[0] -= headerBytes.toInt()
         return Array(count) { readUtf8String(input, budget) }
     }
 

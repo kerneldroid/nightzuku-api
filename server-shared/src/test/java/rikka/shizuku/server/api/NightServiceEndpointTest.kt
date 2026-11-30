@@ -290,6 +290,20 @@ class NightServiceEndpointTest {
         assertEquals(listOf(CALLING_UID), host.capabilityNotifications)
     }
 
+    @Test
+    fun `synchronous transaction with null reply throws IllegalArgumentException instead of NPE`() {
+        val data = Parcel.obtain()
+        try {
+            data.writeInterfaceToken(NightProtocol.DESCRIPTOR)
+            data.setDataPosition(0)
+            assertThrows(IllegalArgumentException::class.java) {
+                endpoint.onTransact(NightProtocol.TRANSACTION_CHECK_PERMISSION, data, null, IBinder.FLAG_ONEWAY)
+            }
+        } finally {
+            data.recycle()
+        }
+    }
+
     private fun attach(version: Int, callback: IBinder? = null): Parcel =
         writeAndTransact(NightProtocol.TRANSACTION_ATTACH) { data ->
             data.writeStrongBinder(callback)

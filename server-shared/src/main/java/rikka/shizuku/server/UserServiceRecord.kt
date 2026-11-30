@@ -208,7 +208,7 @@ abstract class UserServiceRecord(
                 } else {
                     LOGGER.w("No interface descriptor for service record %s, skipping destroy transaction", token)
                 }
-            } else if (activeService == null) {
+            } else {
                 broadcastBinderDied()
             }
         } finally {

@@ -46,4 +46,26 @@ class LargeExecCodecTest {
         val oversized = "A".repeat(NightProtocol.EXEC_MAX_CMDLINE_BYTES + 1024)
         LargeExecCodec.encodeToBytes(arrayOf("/system/bin/sh", "-c", oversized), null, null)
     }
+
+    @Test(expected = IOException::class)
+    fun `decodeFromStream accounts for per-element length headers against budget`() {
+        val baos = java.io.ByteArrayOutputStream()
+        java.io.DataOutputStream(baos).use { out ->
+            out.writeInt(0x4E5A4558) // MAGIC
+            out.writeInt(1)          // VERSION
+            out.writeInt(1)          // cmd count
+            out.writeInt(2)          // "sh"
+            out.writeBytes("sh")
+            out.writeByte(1)         // hasEnv = true
+            // 65_536 empty strings consume 262_144 bytes of header overhead, and
+            // combined with a 4 MiB dir string must exceed EXEC_MAX_CMDLINE_BYTES.
+            out.writeInt(65_536)
+            repeat(65_536) { out.writeInt(0) }
+            out.writeByte(1)         // hasDir = true
+            val dirBytes = ByteArray(NightProtocol.EXEC_MAX_CMDLINE_BYTES - 1024) { 'a'.code.toByte() }
+            out.writeInt(dirBytes.size)
+            out.write(dirBytes)
+        }
+        LargeExecCodec.decodeFromBytes(baos.toByteArray())
+    }
 }

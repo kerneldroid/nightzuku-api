@@ -196,7 +196,7 @@ open class Shizuku protected constructor() {
         @Synchronized
         @RestrictTo(LIBRARY_GROUP_PREFIX)
         fun onBinderReceived(newBinder: IBinder?, packageName: String?) {
-            if (binder === newBinder) return
+            if (binder === newBinder && (newBinder == null || (binderReady && newBinder.pingBinder()))) return
 
             if (newBinder == null) {
                 binder?.let { old ->
@@ -504,6 +504,9 @@ open class Shizuku protected constructor() {
                 return
             }
             if (remove) {
+                val connection = ShizukuServiceConnections.get(args)
+                connection.clearConnections()
+                ShizukuServiceConnections.remove(connection)
                 try {
                     requireService().removeUserService(null, args.forRemove(true))
                 } catch (e: RemoteException) {
@@ -555,10 +558,13 @@ open class Shizuku protected constructor() {
 
         @JvmStatic
         fun checkSelfPermission(): Int {
-            if (permissionGranted) return PackageManager.PERMISSION_GRANTED
-            if (!pingBinder() && NightClient.pingBinder()) {
-                return NightClient.checkSelfPermission()
+            if (!pingBinder()) {
+                if (NightClient.pingBinder()) {
+                    return NightClient.checkSelfPermission()
+                }
+                return PackageManager.PERMISSION_DENIED
             }
+            if (permissionGranted) return PackageManager.PERMISSION_GRANTED
             try {
                 permissionGranted = requireService().checkSelfPermission()
             } catch (e: RemoteException) {
