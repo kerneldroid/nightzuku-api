@@ -278,19 +278,21 @@ object NightClient {
                 updatedDiagnostics = disc
                 shouldDispatchDead = hadSession
             } else {
+                var linked = false
                 try {
                     newBinder.linkToDeath(deathRecipient, 0)
                     linkedBinder = newBinder
+                    linked = true
                 } catch (t: Throwable) {
                     Log.w(TAG, "linkToDeath failed", t)
                     session.set(null)
                     val disc = NightDiagnostics.Disconnected("linkToDeath failed: ${t.message}")
                     diagnostics.set(disc)
                     updatedDiagnostics = disc
-                    return
+                    shouldDispatchDead = existingSession != null
                 }
 
-                if (packageName != null) {
+                if (linked && packageName != null) {
                     try {
                         val attached = attachFlat(newBinder, packageName)
                         updatedDiagnostics = diagnostics.get()
@@ -310,9 +312,9 @@ object NightClient {
                         val disc = NightDiagnostics.Disconnected("Handshake failed: ${t.message}")
                         diagnostics.set(disc)
                         updatedDiagnostics = disc
-                        return
+                        shouldDispatchDead = existingSession != null
                     }
-                } else {
+                } else if (linked) {
                     val sid = nextSessionId.getAndIncrement()
                     val newSession = NightSession(
                         sessionId = sid,
