@@ -217,8 +217,7 @@ open class ShizukuProvider : ContentProvider() {
     }
 
     private fun handleGetLegacyBinder(reply: Bundle): Boolean {
-        val binder: IBinder = Shizuku.getBinder() ?: return false
-        if (!binder.pingBinder()) return false
+        val binder: IBinder = cachedLegacyBinder() ?: return false
         reply.putParcelable(EXTRA_BINDER, BinderContainer(binder))
         return true
     }

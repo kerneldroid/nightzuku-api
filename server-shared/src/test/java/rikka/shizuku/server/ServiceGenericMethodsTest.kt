@@ -293,14 +293,31 @@ class ServiceGenericMethodsTest {
     }
 
     @Test
-    fun `package change broadcasts reach the package changed hook`() {
+    fun `package change broadcasts require manager permission and reach the hook`() {
         val changed = ArrayList<Intent>()
         service.onPackageChangedHook = { changed.add(it) }
 
         val intent = Intent("com.example.PACKAGE_CHANGED")
+        service.manager = false
+        assertThrows(SecurityException::class.java) { service.dispatchPackageChanged(intent) }
+        assertTrue(changed.isEmpty())
+
+        service.manager = true
         service.dispatchPackageChanged(intent)
 
         assertEquals(listOf(intent), changed)
+    }
+
+    @Test
+    fun `isHidden requires manager permission`() {
+        service.manager = false
+        assertThrows(SecurityException::class.java) { service.isHidden(10123) }
+    }
+
+    @Test
+    fun `manager passes enforceCallingPermission without an explicit grant entry`() {
+        service.manager = true
+        service.enforceCallingPermission("getVersion", 10999, 9999)
     }
 
     private fun replyBundle(allowed: Boolean, oneTime: Boolean = false): Bundle = Bundle().apply {

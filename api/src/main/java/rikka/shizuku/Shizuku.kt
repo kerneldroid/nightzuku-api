@@ -217,12 +217,20 @@ open class Shizuku protected constructor() {
 
                 scheduleBinderDeadListeners()
             } else {
+                val hadBinder = binder != null
                 binder?.let { old ->
                     try {
                         old.unlinkToDeath(DEATH_RECIPIENT, 0)
                     } catch (_: Throwable) {
                     }
                 }
+                serverUid = -1
+                serverApiVersion = -1
+                serverPatchVersion = -1
+                serverContext = null
+                permissionGranted = false
+                shouldShowRequestPermissionRationale = false
+                binderReady = false
                 binder = newBinder
                 service = IShizukuService.Stub.asInterface(newBinder)
 
@@ -230,6 +238,12 @@ open class Shizuku protected constructor() {
                     newBinder.linkToDeath(DEATH_RECIPIENT, 0)
                 } catch (_: Throwable) {
                     Log.i(TAG, "attachApplication linkToDeath failed")
+                    binder = null
+                    service = null
+                    if (hadBinder) {
+                        scheduleBinderDeadListeners()
+                    }
+                    return
                 }
 
                 try {

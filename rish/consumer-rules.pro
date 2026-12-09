@@ -1,8 +1,8 @@
-# JNI entry points in librish.so are resolved by name at runtime.
--keepclasseswithmembernames,includedescriptorclasses class rikka.rish.RishHost$Companion {
+# JNI_OnLoad resolves rikka/rish/RishHost and rikka/rish/RishTerminal by name at runtime.
+-keep class rikka.rish.RishHost {
     native <methods>;
 }
 
--keepclasseswithmembernames,includedescriptorclasses class rikka.rish.RishTerminal$Companion {
+-keep class rikka.rish.RishTerminal {
     native <methods>;
 }

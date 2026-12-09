@@ -31,7 +31,6 @@ import moe.shizuku.server.IShizukuService
 import moe.shizuku.server.IShizukuServiceConnection
 import rikka.hidden.compat.ActivityManagerApis
 import rikka.hidden.compat.PackageManagerApis
-import rikka.hidden.compat.PermissionManagerApis
 import rikka.rish.RishConfig
 import rikka.rish.RishHost
 import rikka.rish.RishService
@@ -40,6 +39,7 @@ import rikka.shizuku.server.api.RemoteProcessHolder
 import rikka.shizuku.server.security.TransactGuard
 import rikka.shizuku.server.util.Logger
 import rikka.shizuku.server.util.OsUtils
+import rikka.shizuku.server.util.SystemApisCompat
 import rikka.shizuku.server.util.UserHandleCompat
 
 abstract class Service<
@@ -122,7 +122,7 @@ abstract class Service<
         callingUid: Int,
         callingPid: Int,
         clientRecord: ClientRecord?
-    ): Boolean = false
+    ): Boolean = checkCallerManagerPermission(func, callingUid, callingPid)
 
     fun enforceCallingPermission(func: String) {
         enforceCallingPermission(func, Binder.getCallingUid(), Binder.getCallingPid())
@@ -317,7 +317,7 @@ abstract class Service<
     @Throws(RemoteException::class)
     override fun checkPermission(permission: String): Int {
         enforceCallingPermission("checkPermission")
-        return PermissionManagerApis.checkPermission(permission, Os.getuid())
+        return SystemApisCompat.checkUidPermission(permission, Os.getuid())
     }
 
     override fun getSELinuxContext(): String {
@@ -646,6 +646,7 @@ abstract class Service<
      * installs, uninstalls and replacements by overriding the hook.
      */
     override fun dispatchPackageChanged(intent: Intent) {
+        enforceManagerPermission("dispatchPackageChanged")
         onPackageChanged(intent)
     }
 
@@ -665,6 +666,7 @@ abstract class Service<
      * reported as "hidden".
      */
     override fun isHidden(uid: Int): Boolean {
+        enforceManagerPermission("isHidden")
         val userId = UserHandleCompat.getUserId(uid)
         var resolved = false
         for (packageName in packagesForUid(uid)) {

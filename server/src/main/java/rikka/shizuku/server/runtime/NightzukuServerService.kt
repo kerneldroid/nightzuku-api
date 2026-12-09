@@ -310,7 +310,7 @@ open class NightzukuServerService :
     // --- Binder dispatch -----------------------------------------------------
 
     override fun onTransact(code: Int, data: Parcel, reply: Parcel?, flags: Int): Boolean {
-        if (code in NightProtocol.TRANSACTION_ATTACH..NightProtocol.TRANSACTION_CANCEL_EXEC &&
+        if (code in NightProtocol.TRANSACTION_ATTACH..NightProtocol.TRANSACTION_NEW_PROCESS_FD &&
             isNightWire(data)
         ) {
             return nightEndpoint.onTransact(code, data, reply, flags)

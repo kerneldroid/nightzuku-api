@@ -105,7 +105,8 @@ object ServerStarter {
         callingUid: Int,
         debug: Boolean,
         expectedSigners: Set<String> = emptySet(),
-        starterClass: String = DEFAULT_STARTER_CLASS
+        starterClass: String = DEFAULT_STARTER_CLASS,
+        managerPackageName: String? = null
     ): String {
         val processName = String.format(Locale.ENGLISH, "%s:%s", packageName, processNameSuffix)
         val signersArg = if (expectedSigners.isNotEmpty()) {
@@ -118,6 +119,14 @@ object ServerStarter {
             append(escapeShellArg(managerApkPath))
             append(' ')
             append(appProcess)
+            if (!managerPackageName.isNullOrBlank() &&
+                managerPackageName != ServerConfig.DEFAULT_MANAGER_PACKAGE
+            ) {
+                append(" -D")
+                append(ServerConfig.PROP_MANAGER_PACKAGE)
+                append('=')
+                append(escapeShellArg(managerPackageName))
+            }
             if (debug) {
                 append(' ')
                 append(debugArgs())

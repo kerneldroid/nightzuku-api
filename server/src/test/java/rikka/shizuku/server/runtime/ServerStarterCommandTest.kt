@@ -186,4 +186,21 @@ class ServerStarterCommandTest {
         assertEquals(10123, parsed.uid)
         assertEquals(setOf("aa", "bb"), parsed.expectedSigners)
     }
+
+    @Test
+    fun `custom manager package is propagated as a vm property`() {
+        val command = ServerStarter.commandForUserService(
+            appProcess = "/system/bin/app_process",
+            managerApkPath = "/data/app/com.custom.manager/base.apk",
+            token = "token",
+            packageName = "com.example.client",
+            classname = "com.example.ClientService",
+            processNameSuffix = "user_service",
+            callingUid = 10123,
+            debug = false,
+            managerPackageName = "com.custom.manager"
+        )
+
+        assertTrue(command.contains(" -D${ServerConfig.PROP_MANAGER_PACKAGE}='com.custom.manager' /system/bin "))
+    }
 }

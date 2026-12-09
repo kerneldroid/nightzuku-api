@@ -17,10 +17,8 @@ import java.io.IOException
 import java.io.InputStreamReader
 import java.io.Reader
 import java.nio.charset.StandardCharsets
-import rikka.hidden.compat.PackageManagerApis
-import rikka.hidden.compat.PermissionManagerApis
-import rikka.hidden.compat.UserManagerApis
 import rikka.shizuku.server.util.PackageSignatureVerifier
+import rikka.shizuku.server.util.SystemApisCompat
 import rikka.shizuku.server.util.UserHandleCompat
 
 /**
@@ -414,7 +412,7 @@ open class JsonConfigManager @JvmOverloads constructor(
         var changed = false
         for (userId in enumerateUserIds()) {
             val installed = try {
-                PackageManagerApis.getInstalledPackagesNoThrow(
+                SystemApisCompat.getInstalledPackages(
                     PackageManager.GET_PERMISSIONS.toLong(),
                     userId
                 )
@@ -433,8 +431,12 @@ open class JsonConfigManager @JvmOverloads constructor(
                     continue
                 }
                 val granted = try {
-                    PermissionManagerApis.checkPermission(apiPermission, uid) ==
-                        PackageManager.PERMISSION_GRANTED
+                    SystemApisCompat.checkPackagePermission(
+                        apiPermission,
+                        packageInfo.packageName,
+                        uid,
+                        userId
+                    ) == PackageManager.PERMISSION_GRANTED
                 } catch (t: Throwable) {
                     LOGGER.w(t, "checkPermission(%s, uid %d)", apiPermission, uid)
                     continue
@@ -459,13 +461,13 @@ open class JsonConfigManager @JvmOverloads constructor(
 
     private fun enumerateUserIds(): List<Int> {
         val ids = try {
-            UserManagerApis.getUserIdsNoThrow()
+            SystemApisCompat.getUserIdsOrNull()
         } catch (t: Throwable) {
             LOGGER.w(t, "Unable to enumerate users; importing grants for the current user only")
             null
         }
         if (!ids.isNullOrEmpty()) {
-            return ids.toList()
+            return ids
         }
         return listOf(UserHandleCompat.getUserId(Process.myUid()))
     }

@@ -132,6 +132,7 @@ class ShizukuRemoteProcess : Process, Parcelable {
                         (buf[3].toInt() and 0xFF)
                     cachedExitCode = code
                     closeExitPipe()
+                    unlinkToDeathAndRemove()
                     return code
                 }
             } catch (_: Throwable) {
@@ -143,6 +144,7 @@ class ShizukuRemoteProcess : Process, Parcelable {
                 throw RuntimeException(e)
             }
             cachedExitCode = fallback
+            unlinkToDeathAndRemove()
             return fallback
         }
     }
@@ -325,21 +327,32 @@ class ShizukuRemoteProcess : Process, Parcelable {
     }
 
     fun alive(): Boolean {
-        if (cachedExitCode != null) return false
+        if (cachedExitCode != null) {
+            unlinkToDeathAndRemove()
+            return false
+        }
         val pipe = obtainExitPipe()
         if (pipe != null) {
             return try {
-                !pollExitPipe(pipe, timeoutNanos = 0L)
+                val exited = pollExitPipe(pipe, timeoutNanos = 0L)
+                if (exited) {
+                    unlinkToDeathAndRemove()
+                }
+                !exited
             } catch (_: InterruptedException) {
                 Thread.currentThread().interrupt()
                 true
             }
         }
-        return try {
+        val isAlive = try {
             requireRemote().alive()
         } catch (e: RemoteException) {
             throw RuntimeException(e)
         }
+        if (!isAlive) {
+            unlinkToDeathAndRemove()
+        }
+        return isAlive
     }
 
     @Throws(InterruptedException::class)

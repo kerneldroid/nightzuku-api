@@ -67,7 +67,8 @@ open class NightzukuUserServiceManager(
             callingUid = callingUid,
             debug = debug,
             expectedSigners = baseline.certDigests,
-            starterClass = config.userServiceStarterClass
+            starterClass = config.userServiceStarterClass,
+            managerPackageName = config.managerPackageName
         )
     }
 

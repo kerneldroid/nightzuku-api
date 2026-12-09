@@ -112,6 +112,14 @@ abstract class RishService {
             } else {
                 null
             }
+            if (stdin == null || stdout == null ||
+                ((tty.toInt() and RishConstants.ATTY_ERR) == 0 && stderr == null)
+            ) {
+                runCatching { stdin?.close() }
+                runCatching { stdout?.close() }
+                runCatching { stderr?.close() }
+                throw IllegalArgumentException("Missing stdio file descriptor for createHost")
+            }
             val args = data.createStringArray()
             val env = data.createStringArray()
             val dir = data.readString()

@@ -10,12 +10,19 @@ import android.os.RemoteException
 import android.os.SystemProperties
 import java.io.ByteArrayOutputStream
 import java.io.File
+import java.io.IOException
 import java.io.InputStream
 import java.nio.charset.StandardCharsets
+import java.util.concurrent.ArrayBlockingQueue
 import java.util.concurrent.ConcurrentHashMap
-import java.util.concurrent.Executors
+import java.util.concurrent.Future
+import java.util.concurrent.RejectedExecutionException
+import java.util.concurrent.Semaphore
+import java.util.concurrent.SynchronousQueue
+import java.util.concurrent.ThreadPoolExecutor
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicInteger
 import kerneldroid.nightzuku.api.LargeExecCodec
 import kerneldroid.nightzuku.api.NightProtocol
 import moe.shizuku.server.IShizukuApplication
@@ -75,9 +82,28 @@ open class NightServiceEndpoint(
     private val nightCallbackDeaths = ConcurrentHashMap<Int, IBinder.DeathRecipient>()
     private val callbackUids = ConcurrentHashMap<Int, Int>()
     private val activeExecCalls = ConcurrentHashMap<ExecCallKey, ActiveExecHandle>()
-    private val execPool = Executors.newCachedThreadPool { r ->
-        Thread(r, "night-exec").apply { isDaemon = true }
+    private val execDispatchThreadSeq = AtomicInteger(0)
+    private val execIoThreadSeq = AtomicInteger(0)
+    private val execFastSemaphore = Semaphore(EXEC_FAST_MAX_CONCURRENT, true)
+    private val execDispatchPool = ThreadPoolExecutor(
+        EXEC_DISPATCH_POOL_SIZE,
+        EXEC_DISPATCH_POOL_SIZE,
+        30L,
+        TimeUnit.SECONDS,
+        ArrayBlockingQueue(EXEC_QUEUE_CAPACITY),
+        { r -> Thread(r, "night-exec-dispatch-${execDispatchThreadSeq.incrementAndGet()}").apply { isDaemon = true } },
+        ThreadPoolExecutor.AbortPolicy()
+    ).apply {
+        allowCoreThreadTimeOut(true)
     }
+    private val execIoPool = ThreadPoolExecutor(
+        0,
+        EXEC_IO_MAX_POOL_SIZE,
+        30L,
+        TimeUnit.SECONDS,
+        SynchronousQueue(),
+        { r -> Thread(r, "night-exec-io-${execIoThreadSeq.incrementAndGet()}").apply { isDaemon = true } }
+    )
 
     init {
         attachInterface(null, NightProtocol.DESCRIPTOR)
@@ -386,8 +412,16 @@ open class NightServiceEndpoint(
             }
             NightProtocol.TRANSACTION_NEW_PROCESS_FD -> {
                 data.enforceInterface(NightProtocol.DESCRIPTOR)
+                val callingUid = Binder.getCallingUid()
+                val callingPid = Binder.getCallingPid()
+                enforceShellExecution("newProcess", callingUid, callingPid)
                 val pfd = ParcelFileDescriptor.CREATOR.createFromParcel(data)
-                val decoded = LargeExecCodec.decodeFromParcelFileDescriptor(pfd)
+                val decoded = try {
+                    decodeCommandPipe(pfd)
+                } catch (t: Throwable) {
+                    runCatching { pfd.close() }
+                    throw t
+                }
                 replyNewProcess(decoded.cmd, decoded.env, decoded.dir, requireReply(reply, code))
                 return true
             }
@@ -640,14 +674,31 @@ open class NightServiceEndpoint(
             val stdoutStream = ParcelFileDescriptor.AutoCloseInputStream(spawned.stdoutPfd)
             val stderrStream = ParcelFileDescriptor.AutoCloseInputStream(spawned.stderrPfd)
 
-            val stdoutFuture = execPool.submit {
-                drainStreamIntoBuffer(stdoutStream, stdoutBuffer)
-            }
-            val stderrFuture = execPool.submit {
-                drainStreamIntoBuffer(stderrStream, stderrBuffer)
-            }
-            val waitFuture = execPool.submit<Int> {
-                RishHost.waitForPid(pid)
+            var submittedStdout: Future<*>? = null
+            var submittedStderr: Future<*>? = null
+            val stdoutFuture: Future<*>
+            val stderrFuture: Future<*>
+            val waitFuture: Future<Int>
+            try {
+                submittedStdout = execIoPool.submit {
+                    drainStreamIntoBuffer(stdoutStream, stdoutBuffer)
+                }
+                submittedStderr = execIoPool.submit {
+                    drainStreamIntoBuffer(stderrStream, stderrBuffer)
+                }
+                waitFuture = execIoPool.submit<Int> {
+                    RishHost.waitForPid(pid)
+                }
+                stdoutFuture = submittedStdout
+                stderrFuture = submittedStderr
+            } catch (t: Throwable) {
+                RemoteProcessHolder.killProcessGroup(pid)
+                runCatching { stdoutStream.close() }
+                runCatching { stderrStream.close() }
+                submittedStdout?.cancel(true)
+                submittedStderr?.cancel(true)
+                runCatching { RishHost.waitForPid(pid) }
+                throw t
             }
 
             var timedOut = false
@@ -713,11 +764,26 @@ open class NightServiceEndpoint(
         } catch (_: Throwable) {
         }
 
-        val stdoutFuture = execPool.submit {
-            drainStreamIntoBuffer(process.inputStream, stdoutBuffer)
-        }
-        val stderrFuture = execPool.submit {
-            drainStreamIntoBuffer(process.errorStream, stderrBuffer)
+        var submittedStdout: Future<*>? = null
+        var submittedStderr: Future<*>? = null
+        val stdoutFuture: Future<*>
+        val stderrFuture: Future<*>
+        try {
+            submittedStdout = execIoPool.submit {
+                drainStreamIntoBuffer(process.inputStream, stdoutBuffer)
+            }
+            submittedStderr = execIoPool.submit {
+                drainStreamIntoBuffer(process.errorStream, stderrBuffer)
+            }
+            stdoutFuture = submittedStdout
+            stderrFuture = submittedStderr
+        } catch (t: Throwable) {
+            ProcessCompat.destroyForcibly(process)
+            runCatching { process.inputStream.close() }
+            runCatching { process.errorStream.close() }
+            submittedStdout?.cancel(true)
+            submittedStderr?.cancel(true)
+            throw t
         }
 
         var timedOut = false
@@ -782,23 +848,59 @@ open class NightServiceEndpoint(
         }
     }
 
-    private fun handleExecFastFd(data: Parcel, reply: Parcel) {
-        val callingUid = Binder.getCallingUid()
-        val callingPid = Binder.getCallingPid()
-        service.enforceCallingPermission("execFast")
+    private fun enforceShellExecution(func: String, callingUid: Int, callingPid: Int) {
+        service.enforceCallingPermission(func, callingUid, callingPid)
         TransactGuard.enforceCapability(
             service.configManager,
             callingUid,
-            service.checkCallerManagerPermission("execFast", callingUid, callingPid),
+            service.checkCallerManagerPermission(func, callingUid, callingPid),
             NightProtocol.CAP_SHELL_EXEC,
-            "execFast",
+            func,
             service.clientManager.isOneTimeAccessGranted(callingUid)
         )
+    }
+
+    private fun decodeCommandPipe(pfd: ParcelFileDescriptor): LargeExecCodec.DecodedExecRequest = try {
+        CommandPipe.decode(pfd)
+    } catch (e: IOException) {
+        throw IllegalArgumentException(e.message ?: "Invalid command payload", e)
+    }
+
+    private fun <T> withExecFastPermit(block: () -> T): T {
+        val acquired = try {
+            execFastSemaphore.tryAcquire(EXEC_FAST_ACQUIRE_TIMEOUT_MS, TimeUnit.MILLISECONDS)
+        } catch (e: InterruptedException) {
+            Thread.currentThread().interrupt()
+            throw IllegalStateException("Interrupted while waiting for execFast permit", e)
+        }
+        if (!acquired) {
+            throw IllegalStateException("Too many concurrent execFast requests")
+        }
+        return try {
+            block()
+        } finally {
+            execFastSemaphore.release()
+        }
+    }
+
+    private fun handleExecFastFd(data: Parcel, reply: Parcel) {
+        val callingUid = Binder.getCallingUid()
+        val callingPid = Binder.getCallingPid()
+        enforceShellExecution("execFast", callingUid, callingPid)
 
         val pfd = ParcelFileDescriptor.CREATOR.createFromParcel(data)
-        val timeoutMs = data.readLong().coerceIn(100L, 300_000L)
-        val decoded = LargeExecCodec.decodeFromParcelFileDescriptor(pfd)
-        val out = executeCommandBounded(decoded.cmd, decoded.env, decoded.dir, timeoutMs)
+        val timeoutMs: Long
+        val decoded = try {
+            timeoutMs = data.readLong().coerceIn(100L, 300_000L)
+            decodeCommandPipe(pfd)
+        } catch (t: Throwable) {
+            runCatching { pfd.close() }
+            throw t
+        }
+        enforceShellExecution("execFast", callingUid, callingPid)
+        val out = withExecFastPermit {
+            executeCommandBounded(decoded.cmd, decoded.env, decoded.dir, timeoutMs)
+        }
 
         reply.writeNoException()
         reply.writeInt(out.exitCode)
@@ -811,20 +913,20 @@ open class NightServiceEndpoint(
         val callingUid = Binder.getCallingUid()
         val callId = data.readLong()
         val pfd = ParcelFileDescriptor.CREATOR.createFromParcel(data)
-        val timeoutMs = data.readLong().coerceIn(100L, 300_000L)
-        val reportedPid = if (data.dataAvail() >= 4) data.readInt() else 0
-        val callingPid = resolveOnewayCallingPid(reportedPid, callingUid)
+        val timeoutMs: Long
+        val callingPid: Int
+        try {
+            timeoutMs = data.readLong().coerceIn(100L, 300_000L)
+            val reportedPid = if (data.dataAvail() >= 4) data.readInt() else 0
+            callingPid = resolveOnewayCallingPid(reportedPid, callingUid)
+        } catch (t: Throwable) {
+            runCatching { pfd.close() }
+            logger.w(t, "Failed to parse execAsyncFd parcel for uid=%d callId=%d", callingUid, callId)
+            return
+        }
 
         try {
-            service.enforceCallingPermission("execAsync", callingUid, callingPid)
-            TransactGuard.enforceCapability(
-                service.configManager,
-                callingUid,
-                service.checkCallerManagerPermission("execAsync", callingUid, callingPid),
-                NightProtocol.CAP_SHELL_EXEC,
-                "execAsync",
-                service.clientManager.isOneTimeAccessGranted(callingUid)
-            )
+            enforceShellExecution("execAsync", callingUid, callingPid)
         } catch (t: Throwable) {
             runCatching { pfd.close() }
             val errBytes = (t.message ?: "execAsync rejected").toByteArray(StandardCharsets.UTF_8)
@@ -834,25 +936,46 @@ open class NightServiceEndpoint(
 
         val callKey = ExecCallKey(callingUid, callingPid, callId)
         val handle = ActiveExecHandle(callId, callingUid, callingPid)
-        activeExecCalls[callKey] = handle
+        if (activeExecCalls.putIfAbsent(callKey, handle) != null) {
+            runCatching { pfd.close() }
+            val errBytes = "Duplicate in-flight callId=$callId".toByteArray(StandardCharsets.UTF_8)
+            notifyExecResult(callingPid, callId, -1, false, ByteArray(0), errBytes)
+            return
+        }
 
-        execPool.execute {
-            try {
-                val decoded = LargeExecCodec.decodeFromParcelFileDescriptor(pfd)
-                val out = executeCommandBounded(decoded.cmd, decoded.env, decoded.dir, timeoutMs, handle)
-                if (!handle.clientDied.get() && handle.notified.compareAndSet(false, true)) {
-                    val exitCode = if (handle.cancelled.get() && out.exitCode == 0) 137 else out.exitCode
-                    notifyExecResult(callingPid, callId, exitCode, out.timedOut, out.stdout, out.stderr)
+        try {
+            execDispatchPool.execute {
+                try {
+                    if (handle.cancelled.get()) {
+                        runCatching { pfd.close() }
+                        return@execute
+                    }
+                    enforceShellExecution("execAsync", callingUid, callingPid)
+                    val decoded = decodeCommandPipe(pfd)
+                    if (handle.cancelled.get()) return@execute
+                    enforceShellExecution("execAsync", callingUid, callingPid)
+                    val out = executeCommandBounded(decoded.cmd, decoded.env, decoded.dir, timeoutMs, handle)
+                    if (!handle.clientDied.get() && handle.notified.compareAndSet(false, true)) {
+                        val exitCode = if (handle.cancelled.get() && out.exitCode == 0) 137 else out.exitCode
+                        notifyExecResult(callingPid, callId, exitCode, out.timedOut, out.stdout, out.stderr)
+                    }
+                } catch (t: Throwable) {
+                    runCatching { pfd.close() }
+                    if (!handle.clientDied.get() && handle.notified.compareAndSet(false, true)) {
+                        val exitCode = if (handle.cancelled.get()) 137 else -1
+                        val errBytes = (t.message ?: "execAsync failed").toByteArray(StandardCharsets.UTF_8)
+                        notifyExecResult(callingPid, callId, exitCode, false, ByteArray(0), errBytes)
+                    }
+                } finally {
+                    activeExecCalls.remove(callKey, handle)
                 }
-            } catch (t: Throwable) {
-                runCatching { pfd.close() }
-                if (!handle.clientDied.get() && handle.notified.compareAndSet(false, true)) {
-                    val exitCode = if (handle.cancelled.get()) 137 else -1
-                    val errBytes = (t.message ?: "execAsync failed").toByteArray(StandardCharsets.UTF_8)
-                    notifyExecResult(callingPid, callId, exitCode, false, ByteArray(0), errBytes)
-                }
-            } finally {
-                activeExecCalls.remove(callKey, handle)
+            }
+        } catch (e: RejectedExecutionException) {
+            runCatching { pfd.close() }
+            activeExecCalls.remove(callKey, handle)
+            if (!handle.clientDied.get() && handle.notified.compareAndSet(false, true)) {
+                val errBytes = (e.message ?: "execAsync queue is full").toByteArray(StandardCharsets.UTF_8)
+                notifyExecResult(callingPid, callId, -1, false, ByteArray(0), errBytes)
             }
         }
     }
@@ -860,15 +983,7 @@ open class NightServiceEndpoint(
     private fun handleExecFast(data: Parcel, reply: Parcel) {
         val callingUid = Binder.getCallingUid()
         val callingPid = Binder.getCallingPid()
-        service.enforceCallingPermission("execFast")
-        TransactGuard.enforceCapability(
-            service.configManager,
-            callingUid,
-            service.checkCallerManagerPermission("execFast", callingUid, callingPid),
-            NightProtocol.CAP_SHELL_EXEC,
-            "execFast",
-            service.clientManager.isOneTimeAccessGranted(callingUid)
-        )
+        enforceShellExecution("execFast", callingUid, callingPid)
 
         val cmd = data.createStringArray()
         if (cmd.isNullOrEmpty()) {
@@ -878,7 +993,9 @@ open class NightServiceEndpoint(
         val dir = data.readString()
         val timeoutMs = data.readLong().coerceIn(100L, 300_000L)
 
-        val out = executeCommandBounded(cmd, env, dir, timeoutMs)
+        val out = withExecFastPermit {
+            executeCommandBounded(cmd, env, dir, timeoutMs)
+        }
 
         reply.writeNoException()
         reply.writeInt(out.exitCode)
@@ -924,15 +1041,7 @@ open class NightServiceEndpoint(
         val callingPid = resolveOnewayCallingPid(reportedPid, callingUid)
 
         try {
-            service.enforceCallingPermission("execAsync", callingUid, callingPid)
-            TransactGuard.enforceCapability(
-                service.configManager,
-                callingUid,
-                service.checkCallerManagerPermission("execAsync", callingUid, callingPid),
-                NightProtocol.CAP_SHELL_EXEC,
-                "execAsync",
-                service.clientManager.isOneTimeAccessGranted(callingUid)
-            )
+            enforceShellExecution("execAsync", callingUid, callingPid)
             if (cmd.isNullOrEmpty()) {
                 throw IllegalArgumentException("Command array must not be empty")
             }
@@ -944,23 +1053,37 @@ open class NightServiceEndpoint(
 
         val callKey = ExecCallKey(callingUid, callingPid, callId)
         val handle = ActiveExecHandle(callId, callingUid, callingPid)
-        activeExecCalls[callKey] = handle
+        if (activeExecCalls.putIfAbsent(callKey, handle) != null) {
+            val errBytes = "Duplicate in-flight callId=$callId".toByteArray(StandardCharsets.UTF_8)
+            notifyExecResult(callingPid, callId, -1, false, ByteArray(0), errBytes)
+            return
+        }
 
-        execPool.execute {
-            try {
-                val out = executeCommandBounded(cmd, env, dir, timeoutMs, handle)
-                if (!handle.clientDied.get() && handle.notified.compareAndSet(false, true)) {
-                    val exitCode = if (handle.cancelled.get() && out.exitCode == 0) 137 else out.exitCode
-                    notifyExecResult(callingPid, callId, exitCode, out.timedOut, out.stdout, out.stderr)
+        try {
+            execDispatchPool.execute {
+                try {
+                    if (handle.cancelled.get()) return@execute
+                    enforceShellExecution("execAsync", callingUid, callingPid)
+                    val out = executeCommandBounded(cmd, env, dir, timeoutMs, handle)
+                    if (!handle.clientDied.get() && handle.notified.compareAndSet(false, true)) {
+                        val exitCode = if (handle.cancelled.get() && out.exitCode == 0) 137 else out.exitCode
+                        notifyExecResult(callingPid, callId, exitCode, out.timedOut, out.stdout, out.stderr)
+                    }
+                } catch (t: Throwable) {
+                    if (!handle.clientDied.get() && handle.notified.compareAndSet(false, true)) {
+                        val exitCode = if (handle.cancelled.get()) 137 else -1
+                        val errBytes = (t.message ?: "execAsync failed").toByteArray(StandardCharsets.UTF_8)
+                        notifyExecResult(callingPid, callId, exitCode, false, ByteArray(0), errBytes)
+                    }
+                } finally {
+                    activeExecCalls.remove(callKey, handle)
                 }
-            } catch (t: Throwable) {
-                if (!handle.clientDied.get() && handle.notified.compareAndSet(false, true)) {
-                    val exitCode = if (handle.cancelled.get()) 137 else -1
-                    val errBytes = (t.message ?: "execAsync failed").toByteArray(StandardCharsets.UTF_8)
-                    notifyExecResult(callingPid, callId, exitCode, false, ByteArray(0), errBytes)
-                }
-            } finally {
-                activeExecCalls.remove(callKey, handle)
+            }
+        } catch (e: RejectedExecutionException) {
+            activeExecCalls.remove(callKey, handle)
+            if (!handle.clientDied.get() && handle.notified.compareAndSet(false, true)) {
+                val errBytes = (e.message ?: "execAsync queue is full").toByteArray(StandardCharsets.UTF_8)
+                notifyExecResult(callingPid, callId, -1, false, ByteArray(0), errBytes)
             }
         }
     }
@@ -1033,5 +1156,13 @@ open class NightServiceEndpoint(
             }
         } catch (_: Throwable) {
         }
+    }
+
+    companion object {
+        private const val EXEC_DISPATCH_POOL_SIZE = 4
+        private const val EXEC_QUEUE_CAPACITY = 64
+        private const val EXEC_IO_MAX_POOL_SIZE = 64
+        private const val EXEC_FAST_MAX_CONCURRENT = 4
+        private const val EXEC_FAST_ACQUIRE_TIMEOUT_MS = 250L
     }
 }

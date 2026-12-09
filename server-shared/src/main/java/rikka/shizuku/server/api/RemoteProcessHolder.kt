@@ -44,6 +44,9 @@ class RemoteProcessHolder private constructor(
     )
 
     private var deathRecipient: IBinder.DeathRecipient? = null
+    private var outClaimed: Boolean = false
+    private var inClaimed: Boolean = false
+    private var errClaimed: Boolean = false
     private val exitPipe: Array<ParcelFileDescriptor>? = runCatching {
         ParcelFileDescriptor.createPipe()
     }.getOrNull()
@@ -63,6 +66,8 @@ class RemoteProcessHolder private constructor(
                         if (alive()) {
                             destroy()
                             LOGGER.i("destroy process (pid=%d) because the owner is dead", pid)
+                        } else {
+                            closeCachedStreams()
                         }
                     } catch (e: Throwable) {
                         LOGGER.w(e, "failed to destroy process")
@@ -143,6 +148,12 @@ class RemoteProcessHolder private constructor(
     }
 
     @Synchronized
+    private fun closeExitReadPfd() {
+        runCatching { exitReadPfd?.close() }
+        exitReadPfd = null
+    }
+
+    @Synchronized
     private fun closeCachedStreams() {
         runCatching { `in`?.close() }
         runCatching { out?.close() }
@@ -156,41 +167,62 @@ class RemoteProcessHolder private constructor(
 
     @Synchronized
     override fun getOutputStream(): ParcelFileDescriptor {
-        if (out == null) {
-            val proc = process ?: throw IllegalStateException("Process output stream is unavailable")
-            out = try {
-                ParcelFileDescriptorUtil.pipeTo(proc.outputStream)
-            } catch (e: IOException) {
-                throw IllegalStateException(e)
-            }
+        val preopened = out
+        if (preopened != null) {
+            out = null
+            outClaimed = true
+            return preopened
         }
-        return out!!
+        if (outClaimed) {
+            throw IllegalStateException("Process output stream has already been claimed")
+        }
+        val proc = process ?: throw IllegalStateException("Process output stream is unavailable")
+        outClaimed = true
+        return try {
+            ParcelFileDescriptorUtil.pipeTo(proc.outputStream)
+        } catch (e: IOException) {
+            throw IllegalStateException(e)
+        }
     }
 
     @Synchronized
     override fun getInputStream(): ParcelFileDescriptor {
-        if (`in` == null) {
-            val proc = process ?: throw IllegalStateException("Process input stream is unavailable")
-            `in` = try {
-                ParcelFileDescriptorUtil.pipeFrom(proc.inputStream)
-            } catch (e: IOException) {
-                throw IllegalStateException(e)
-            }
+        val preopened = `in`
+        if (preopened != null) {
+            `in` = null
+            inClaimed = true
+            return preopened
         }
-        return `in`!!
+        if (inClaimed) {
+            throw IllegalStateException("Process input stream has already been claimed")
+        }
+        val proc = process ?: throw IllegalStateException("Process input stream is unavailable")
+        inClaimed = true
+        return try {
+            ParcelFileDescriptorUtil.pipeFrom(proc.inputStream)
+        } catch (e: IOException) {
+            throw IllegalStateException(e)
+        }
     }
 
     @Synchronized
     override fun getErrorStream(): ParcelFileDescriptor {
-        if (err == null) {
-            val proc = process ?: throw IllegalStateException("Process error stream is unavailable")
-            err = try {
-                ParcelFileDescriptorUtil.pipeFrom(proc.errorStream)
-            } catch (e: IOException) {
-                throw IllegalStateException(e)
-            }
+        val preopened = err
+        if (preopened != null) {
+            err = null
+            errClaimed = true
+            return preopened
         }
-        return err!!
+        if (errClaimed) {
+            throw IllegalStateException("Process error stream has already been claimed")
+        }
+        val proc = process ?: throw IllegalStateException("Process error stream is unavailable")
+        errClaimed = true
+        return try {
+            ParcelFileDescriptorUtil.pipeFrom(proc.errorStream)
+        } catch (e: IOException) {
+            throw IllegalStateException(e)
+        }
     }
 
     @Synchronized
@@ -203,6 +235,7 @@ class RemoteProcessHolder private constructor(
     override fun waitFor(): Int {
         return try {
             exitLatch.await()
+            closeExitReadPfd()
             cachedExitCode
         } catch (e: InterruptedException) {
             Thread.currentThread().interrupt()
@@ -217,10 +250,12 @@ class RemoteProcessHolder private constructor(
             if (process != null) {
                 val code = process.exitValue()
                 signalProcessExited(code)
+                closeExitReadPfd()
                 return code
             }
             throw IllegalThreadStateException("Process (pid=$pid) has not exited")
         }
+        closeExitReadPfd()
         unlinkTokenToDeath()
         return cachedExitCode
     }
@@ -264,6 +299,7 @@ class RemoteProcessHolder private constructor(
         return try {
             val exited = exitLatch.await(timeout.coerceAtLeast(0L), unit)
             if (exited) {
+                closeExitReadPfd()
                 unlinkTokenToDeath()
             }
             exited
