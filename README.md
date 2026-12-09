@@ -2,7 +2,7 @@
 
 Kotlin-first privileged IPC protocol, client SDK, dual-wire `ContentProvider`, Rust PTY/process-group bridge (`rish`), and standalone server runtime for [Nightzuku](https://github.com/kerneldroid/Nightzuku).
 
-**Latest release:** [`13.2.2`](https://github.com/kerneldroid/nightzuku-api/releases/tag/v13.2.2) · [Maven Central](https://central.sonatype.com/artifact/io.github.kerneldroid/api/13.2.2) · [GitHub Packages](https://github.com/kerneldroid?tab=packages&repo_name=nightzuku-api) · [Developer Wiki](https://github.com/kerneldroid/nightzuku-api/wiki)
+**Latest release:** [`13.2.4`](https://github.com/kerneldroid/nightzuku-api/releases/tag/v13.2.4) · [Maven Central](https://central.sonatype.com/artifact/io.github.kerneldroid/api/13.2.4) · [GitHub Packages](https://github.com/kerneldroid?tab=packages&repo_name=nightzuku-api) · [Developer Wiki](https://github.com/kerneldroid/nightzuku-api/wiki)
 
 ## Modules
 
@@ -24,9 +24,9 @@ repositories {
 }
 
 dependencies {
-    implementation("io.github.kerneldroid:api:13.2.2")
-    implementation("io.github.kerneldroid:provider:13.2.2")
-    implementation("io.github.kerneldroid:rish:13.2.2") // optional: PTY / setsid spawner
+    implementation("io.github.kerneldroid:api:13.2.4")
+    implementation("io.github.kerneldroid:provider:13.2.4")
+    implementation("io.github.kerneldroid:rish:13.2.4") // optional: PTY / setsid spawner
 }
 ```
 
