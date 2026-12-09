@@ -1,5 +1,6 @@
 package rikka.shizuku.server.api
 
+import android.os.Build
 import android.os.ParcelFileDescriptor
 import android.os.SystemClock
 import android.system.ErrnoException
@@ -21,8 +22,10 @@ internal object CommandPipe {
             if (!OsConstants.S_ISFIFO(Os.fstat(fd).st_mode)) {
                 throw IOException("Expected a command payload pipe")
             }
-            val flags = Os.fcntlInt(fd, OsConstants.F_GETFL, 0)
-            Os.fcntlInt(fd, OsConstants.F_SETFL, flags or OsConstants.O_NONBLOCK)
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                val flags = Os.fcntlInt(fd, OsConstants.F_GETFL, 0)
+                Os.fcntlInt(fd, OsConstants.F_SETFL, flags or OsConstants.O_NONBLOCK)
+            }
             val pollFd = StructPollfd().apply {
                 this.fd = fd
                 events = OsConstants.POLLIN.toShort()
