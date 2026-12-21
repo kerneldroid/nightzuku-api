@@ -9,7 +9,10 @@ import java.io.DataOutputStream
 import java.io.IOException
 import java.io.InputStream
 import java.nio.charset.StandardCharsets
-import java.util.concurrent.Executors
+import java.util.concurrent.RejectedExecutionException
+import java.util.concurrent.SynchronousQueue
+import java.util.concurrent.ThreadPoolExecutor
+import java.util.concurrent.TimeUnit
 
 /**
  * Out-of-band pipe/FD codec for transmitting multi-megabyte command vectors (`cmd`, `env`, `dir`)
@@ -22,9 +25,18 @@ object LargeExecCodec {
     private const val VERSION = 1
     private const val MAX_ARRAY_ITEMS = 65_536
 
-    private val pipeWriterExecutor = Executors.newCachedThreadPool { r ->
-        Thread(r, "night-fd-cmd-writer").apply { isDaemon = true }
-    }
+    // Magic, version and two one-byte presence flags. Each array and string
+    // additionally carries its own four-byte count or length.
+    private const val FIXED_BYTES = 2 * Int.SIZE_BYTES + 2
+
+    // A reader can stall indefinitely. Never queue another large buffer behind
+    // blocked writers or run a pipe write on the caller's Binder thread.
+    private val pipeWriterExecutor = ThreadPoolExecutor(
+        0, 8, 30L, TimeUnit.SECONDS, SynchronousQueue<Runnable>(),
+        java.util.concurrent.ThreadFactory { r ->
+            Thread(r, "night-fd-cmd-writer").apply { isDaemon = true }
+        }
+    )
 
     data class DecodedExecRequest(
         val cmd: Array<String>,
@@ -49,21 +61,36 @@ object LargeExecCodec {
 
     @JvmStatic
     fun estimateCommandBytes(cmd: Array<String>, env: Array<String>?, dir: String?): Int {
-        var total = 24
-        for (s in cmd) {
-            val safe = s as String? ?: ""
-            total += 4 + safe.toByteArray(StandardCharsets.UTF_8).size
-        }
+        var total = FIXED_BYTES.toLong() + Int.SIZE_BYTES
+        for (value in cmd) total += Int.SIZE_BYTES + utf8Length(value)
         if (env != null) {
-            for (s in env) {
-                val safe = s as String? ?: ""
-                total += 4 + safe.toByteArray(StandardCharsets.UTF_8).size
+            total += Int.SIZE_BYTES
+            for (value in env) total += Int.SIZE_BYTES + utf8Length(value)
+        }
+        if (dir != null) total += Int.SIZE_BYTES + utf8Length(dir)
+        return total.coerceAtMost(Int.MAX_VALUE.toLong()).toInt()
+    }
+
+    // Avoid allocating encoded copies just to choose the transport. A lone
+    // surrogate becomes the UTF-8 encoder's single-byte replacement ('?').
+    private fun utf8Length(value: String?): Long {
+        if (value == null) return 0
+        var size = 0L
+        var i = 0
+        while (i < value.length) {
+            val ch = value[i++]
+            size += when {
+                ch.code < 0x80 -> 1
+                ch.code < 0x800 -> 2
+                !ch.isSurrogate() -> 3
+                ch.isHighSurrogate() && i < value.length && value[i].isLowSurrogate() -> {
+                    i++
+                    4
+                }
+                else -> 1
             }
         }
-        if (dir != null) {
-            total += 4 + dir.toByteArray(StandardCharsets.UTF_8).size
-        }
-        return total
+        return size
     }
 
     @JvmStatic
@@ -130,13 +157,20 @@ object LargeExecCodec {
         if (bytes.size > NightProtocol.EXEC_MAX_CMDLINE_BYTES) {
             throw IOException("Command payload exceeds maximum (${NightProtocol.EXEC_MAX_CMDLINE_BYTES} bytes)")
         }
-        return decodeFromStream(ByteArrayInputStream(bytes))
+        val input = DataInputStream(ByteArrayInputStream(bytes))
+        val request = decodeFrame(input)
+        if (input.available() != 0) throw IOException("Trailing data in command payload")
+        return request
     }
 
     @JvmStatic
     @Throws(IOException::class)
     fun decodeFromStream(stream: InputStream): DecodedExecRequest {
-        val input = DataInputStream(BufferedInputStream(stream))
+        // Do not wait for EOF on a live pipe once a complete frame has arrived.
+        return decodeFrame(DataInputStream(BufferedInputStream(stream)))
+    }
+
+    private fun decodeFrame(input: DataInputStream): DecodedExecRequest {
         val magic = input.readInt()
         if (magic != MAGIC) {
             throw IOException("Invalid command payload magic: 0x${Integer.toHexString(magic)}")
@@ -145,14 +179,14 @@ object LargeExecCodec {
         if (version != VERSION) {
             throw IOException("Unsupported command payload version: $version")
         }
-        val budget = intArrayOf(NightProtocol.EXEC_MAX_CMDLINE_BYTES)
+        val budget = intArrayOf(NightProtocol.EXEC_MAX_CMDLINE_BYTES - FIXED_BYTES)
         val cmd = readStringArray(input, budget)
         if (cmd.isEmpty()) {
             throw IOException("Command array must not be empty")
         }
-        val hasEnv = input.readByte().toInt() != 0
+        val hasEnv = readPresence(input)
         val env = if (hasEnv) readStringArray(input, budget) else null
-        val hasDir = input.readByte().toInt() != 0
+        val hasDir = readPresence(input)
         val dir = if (hasDir) readUtf8String(input, budget) else null
         return DecodedExecRequest(cmd, env, dir)
     }
@@ -169,15 +203,22 @@ object LargeExecCodec {
         val pipe = ParcelFileDescriptor.createPipe()
         val readEnd = pipe[0]
         val writeEnd = pipe[1]
-        pipeWriterExecutor.execute {
-            try {
-                ParcelFileDescriptor.AutoCloseOutputStream(writeEnd).use { out ->
-                    out.write(encoded)
-                    out.flush()
+        try {
+            pipeWriterExecutor.execute {
+                try {
+                    ParcelFileDescriptor.AutoCloseOutputStream(writeEnd).use { it.write(encoded) }
+                } catch (_: IOException) {
+                    // The caller may have cancelled and closed the read end.
+                    runCatching { writeEnd.close() }
                 }
-            } catch (_: Throwable) {
-                runCatching { writeEnd.close() }
             }
+        } catch (failure: Throwable) {
+            runCatching { readEnd.close() }
+            runCatching { writeEnd.close() }
+            if (failure is RejectedExecutionException) {
+                throw IOException("Too many concurrent command pipe writers", failure)
+            }
+            throw failure
         }
         return readEnd
     }
@@ -200,29 +241,31 @@ object LargeExecCodec {
         }
     }
 
-    @Throws(IOException::class)
+    private fun readPresence(input: DataInputStream): Boolean = when (input.readUnsignedByte()) {
+        0 -> false
+        1 -> true
+        else -> throw IOException("Invalid command presence flag")
+    }
+
     private fun readStringArray(input: DataInputStream, budget: IntArray): Array<String> {
+        budget[0] -= Int.SIZE_BYTES
         val count = input.readInt()
-        if (count < 0 || count > MAX_ARRAY_ITEMS) {
+        if (count !in 0..MAX_ARRAY_ITEMS || budget[0] < 0 || count > budget[0] / Int.SIZE_BYTES) {
             throw IOException("Invalid string array count: $count")
         }
-        val headerBytes = count.toLong() * 4L
-        if (headerBytes > budget[0]) {
-            throw IOException("String array header ($headerBytes bytes) exceeds remaining budget (${budget[0]})")
-        }
-        budget[0] -= headerBytes.toInt()
         return Array(count) { readUtf8String(input, budget) }
     }
 
-    @Throws(IOException::class)
     private fun readUtf8String(input: DataInputStream, budget: IntArray): String {
+        budget[0] -= Int.SIZE_BYTES
         val len = input.readInt()
         if (len < 0 || len > budget[0]) {
             throw IOException("Invalid string length $len (remaining budget=${budget[0]})")
         }
         budget[0] -= len
+        if (len == 0) return ""
         val bytes = ByteArray(len)
         input.readFully(bytes)
-        return String(bytes, StandardCharsets.UTF_8)
+        return bytes.decodeToString(throwOnInvalidSequence = true)
     }
 }

@@ -4,6 +4,7 @@ import java.io.IOException
 import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNull
+import org.junit.Assert.assertThrows
 import org.junit.Assert.assertTrue
 import org.junit.Test
 
@@ -66,6 +67,43 @@ class LargeExecCodecTest {
             out.writeInt(dirBytes.size)
             out.write(dirBytes)
         }
-        LargeExecCodec.decodeFromBytes(baos.toByteArray())
+        LargeExecCodec.decodeFromStream(baos.toByteArray().inputStream())
+    }
+
+    @Test
+    fun `estimate matches wire bytes for Unicode and optional fields`() {
+        val cmd = arrayOf("sh", "", "é", "汉字", "🌙", "\uD800")
+        for (env in listOf(null, emptyArray(), arrayOf("LANG=русский"))) {
+            for (dir in listOf(null, "", "/data/🌙")) {
+                val bytes = LargeExecCodec.encodeToBytes(cmd, env, dir)
+                assertEquals(bytes.size, LargeExecCodec.estimateCommandBytes(cmd, env, dir))
+            }
+        }
+    }
+
+    @Test
+    fun `exact limit succeeds and stream rejects one extra byte including headers`() {
+        val max = NightProtocol.EXEC_MAX_CMDLINE_BYTES
+        val arg = "x".repeat(max - 18)
+        val bytes = LargeExecCodec.encodeToBytes(arrayOf(arg), null, null)
+        assertEquals(max, bytes.size)
+        assertEquals(arg, LargeExecCodec.decodeFromStream(bytes.inputStream()).cmd.single())
+        val oversized = bytes.copyOf(max + 1)
+        java.nio.ByteBuffer.wrap(oversized).putInt(12, arg.length + 1)
+        oversized[max - 2] = 120
+        assertThrows(IOException::class.java) {
+            LargeExecCodec.decodeFromStream(oversized.inputStream())
+        }
+    }
+
+    @Test
+    fun `reject invalid presence flags malformed UTF8 and trailing bytes`() {
+        val frame = LargeExecCodec.encodeToBytes(arrayOf("x"), null, null)
+        for (index in 16..18) {
+            val invalid = frame.clone()
+            invalid[index] = -1
+            assertThrows(IOException::class.java) { LargeExecCodec.decodeFromBytes(invalid) }
+        }
+        assertThrows(IOException::class.java) { LargeExecCodec.decodeFromBytes(frame + 0.toByte()) }
     }
 }
