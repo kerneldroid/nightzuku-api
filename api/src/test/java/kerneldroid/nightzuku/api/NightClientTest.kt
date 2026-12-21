@@ -103,9 +103,63 @@ class NightClientTest {
         assertEquals(PackageManager.PERMISSION_DENIED, Shizuku.checkSelfPermission())
     }
 
+    @Test
+    fun `replacement retires pending work and ignores stale death and permission callbacks`() {
+        val old = MutableAliveBinder(true)
+        val next = MutableAliveBinder(false)
+        NightClient.onBinderReceived(old, "com.example.client")
+        val pending = NightClient.execAsyncFuture(arrayOf("unused"))
+        assertFalse(pending.isDone)
+        NightClient.onBinderReceived(next, "com.example.client")
+        assertTrue(pending.isCompletedExceptionally)
+        old.death.binderDied()
+        val data = Parcel.obtain()
+        try {
+            data.writeInterfaceToken(NightProtocol.CALLBACK_DESCRIPTOR)
+            data.writeInt(1)
+            data.writeInt(0)
+            data.writeInt(123)
+            old.callback.transact(NightProtocol.CALLBACK_ON_PERMISSION_CHANGED, data, null, 0)
+        } finally {
+            data.recycle()
+        }
+        assertTrue(NightClient.getBinder() === next)
+        assertFalse(NightClient.getSession()!!.permissionGranted)
+        next.death.binderDied()
+        assertFalse(NightClient.pingBinder())
+    }
+
+    @Test
+    fun `same binder can upgrade a provisional session and duplicate cancels send once`() {
+        val server = MutableAliveBinder(true)
+        NightClient.onBinderReceived(server, null)
+        val stale = server.death
+        NightClient.onBinderReceived(server, "com.example.client")
+        stale.binderDied()
+        assertEquals(2000, NightClient.getUid())
+        val future = NightClient.execAsyncFuture(arrayOf("unused"))
+        future.cancel(true)
+        future.cancel(true)
+        assertEquals(1, server.cancels)
+    }
+
+    @Test
+    fun `unsupported attach does not publish an empty session`() {
+        NightClient.onBinderReceived(Binder(), "com.example.client")
+        assertTrue(NightClient.getSession() == null)
+        assertTrue(NightClient.getDiagnostics() is NightDiagnostics.Disconnected)
+    }
+
     private class MutableAliveBinder(private val granted: Boolean) : Binder() {
         @Volatile
         var alive: Boolean = true
+        lateinit var death: IBinder.DeathRecipient
+        lateinit var callback: IBinder
+        var cancels = 0
+
+        override fun linkToDeath(recipient: IBinder.DeathRecipient, flags: Int) {
+            death = recipient
+        }
 
         override fun pingBinder(): Boolean = alive
 
@@ -113,8 +167,14 @@ class NightClientTest {
 
         override fun onTransact(code: Int, data: Parcel, reply: Parcel?, flags: Int): Boolean {
             when (code) {
+                NightProtocol.TRANSACTION_EXEC_ASYNC -> return true
+                NightProtocol.TRANSACTION_CANCEL_EXEC -> {
+                    cancels++
+                    return true
+                }
                 NightProtocol.TRANSACTION_ATTACH -> {
                     data.enforceInterface(NightProtocol.DESCRIPTOR)
+                    callback = data.readStrongBinder()!!
                     reply?.writeNoException()
                     reply?.writeInt(NightProtocol.ATTACH_STATUS_OK)
                     reply?.writeInt(NightProtocol.PROTOCOL_VERSION)

@@ -160,9 +160,9 @@ object NightClient {
 
     private val session = AtomicReference<NightSession?>()
     private val diagnostics = AtomicReference<NightDiagnostics>(NightDiagnostics.Idle)
-    private val pendingExecCalls = ConcurrentHashMap<Long, CompletableFuture<ExecResult>>()
+    private val pendingExecCalls = ConcurrentHashMap<Long, ExecCallFuture>()
 
-    private var linkedBinder: IBinder? = null
+    private var linkedBinder: Pair<IBinder, IBinder.DeathRecipient>? = null
 
     private val mainHandler = Handler(Looper.getMainLooper())
     private val receivedListeners = CopyOnWriteArrayList<ListenerHolder<OnBinderReceivedListener>>()
@@ -171,7 +171,8 @@ object NightClient {
     private val diagnosticsListeners = CopyOnWriteArrayList<ListenerHolder<OnDiagnosticsListener>>()
 
     private class ExecCallFuture(
-        private val callId: Long
+        private val callId: Long,
+        val owner: NightSession
     ) : CompletableFuture<ExecResult>() {
         override fun cancel(mayInterruptIfRunning: Boolean): Boolean {
             val cancelled = super.cancel(mayInterruptIfRunning)
@@ -182,7 +183,7 @@ object NightClient {
         }
     }
 
-    private val callbackBinder: Binder = object : Binder() {
+    private fun callbackBinder(sid: Long): Binder = object : Binder() {
         override fun onTransact(code: Int, data: Parcel, reply: Parcel?, flags: Int): Boolean {
             when (code) {
                 INTERFACE_TRANSACTION -> {
@@ -195,7 +196,7 @@ object NightClient {
                     val rationale = data.readInt() != 0
                     val caps = data.readInt()
                     session.updateAndGet { current ->
-                        current?.copy(
+                        if (current?.sessionId != sid) current else current.copy(
                             permissionGranted = granted,
                             shouldShowRationale = rationale,
                             capabilities = caps
@@ -208,13 +209,14 @@ object NightClient {
                     val requestCode = data.readInt()
                     val allowed = data.readInt() != 0
                     val caps = data.readInt()
-                    session.updateAndGet { current ->
-                        current?.copy(
+                    val updated = session.updateAndGet { current ->
+                        if (current?.sessionId != sid) current else current.copy(
                             permissionGranted = allowed,
                             shouldShowRationale = if (allowed) false else current.shouldShowRationale,
                             capabilities = caps
                         )
                     }
+                    if (updated?.sessionId != sid) return true
                     val grantResult = if (allowed) PackageManager.PERMISSION_GRANTED else PackageManager.PERMISSION_DENIED
                     dispatchPermissionResult(requestCode, grantResult, caps)
                     return true
@@ -222,13 +224,15 @@ object NightClient {
                 NightProtocol.CALLBACK_ON_EXEC_RESULT -> {
                     data.enforceInterface(NightProtocol.CALLBACK_DESCRIPTOR)
                     val callId = data.readLong()
+                    val pending = pendingExecCalls[callId] ?: return true
+                    if (pending.owner.sessionId != sid) return true
                     val exitCode = data.readInt()
                     val timedOut = data.readInt() != 0
                     val stdout = data.createByteArray() ?: ByteArray(0)
                     val stderr = data.createByteArray() ?: ByteArray(0)
-                    pendingExecCalls.remove(callId)?.complete(
-                        ExecResult(exitCode, timedOut, stdout, stderr)
-                    )
+                    if (pendingExecCalls.remove(callId, pending)) {
+                        pending.complete(ExecResult(exitCode, timedOut, stdout, stderr))
+                    }
                     return true
                 }
             }
@@ -236,38 +240,40 @@ object NightClient {
         }
     }
 
-    private val deathRecipient = IBinder.DeathRecipient {
-        onBinderReceived(null, null)
-    }
-
     private fun unlinkCurrentLocked() {
-        val currentLinked = linkedBinder ?: return
+        val (currentLinked, recipient) = linkedBinder ?: return
         linkedBinder = null
         try {
-            currentLinked.unlinkToDeath(deathRecipient, 0)
+            currentLinked.unlinkToDeath(recipient, 0)
         } catch (_: Throwable) {
-        }
-    }
-
-    private fun failPendingExecCalls(reason: String) {
-        val keys = ArrayList(pendingExecCalls.keys)
-        for (callId in keys) {
-            pendingExecCalls.remove(callId)?.completeExceptionally(RemoteException(reason))
         }
     }
 
     @JvmStatic
     fun onBinderReceived(newBinder: IBinder?, packageName: String?) {
+        updateBinder(newBinder, packageName, null)
+    }
+
+    private fun updateBinder(newBinder: IBinder?, packageName: String?, deadSessionId: Long?) {
+        val retired: List<ExecCallFuture>
         var shouldDispatchReceived = false
         var shouldDispatchDead = false
         var updatedDiagnostics: NightDiagnostics? = null
 
         synchronized(stateLock) {
             val existingSession = session.get()
-            if (newBinder != null && existingSession?.binder === newBinder && newBinder.pingBinder()) {
+            // A death callback can already be queued when unlinkToDeath succeeds.
+            if (deadSessionId != null && existingSession?.sessionId != deadSessionId) return
+            if (newBinder != null && existingSession?.binder === newBinder && newBinder.pingBinder() &&
+                (packageName == null || existingSession.serverUid >= 0)
+            ) {
                 return
             }
 
+            // Registration uses the same lock. Complete outside it, since futures run user code.
+            retired = pendingExecCalls.entries.mapNotNull { (id, future) ->
+                if (pendingExecCalls.remove(id, future)) future else null
+            }
             unlinkCurrentLocked()
 
             if (newBinder == null) {
@@ -278,10 +284,12 @@ object NightClient {
                 updatedDiagnostics = disc
                 shouldDispatchDead = hadSession
             } else {
+                val sid = nextSessionId.getAndIncrement()
+                val deathRecipient = IBinder.DeathRecipient { updateBinder(null, null, sid) }
                 var linked = false
                 try {
                     newBinder.linkToDeath(deathRecipient, 0)
-                    linkedBinder = newBinder
+                    linkedBinder = newBinder to deathRecipient
                     linked = true
                 } catch (t: Throwable) {
                     Log.w(TAG, "linkToDeath failed", t)
@@ -294,7 +302,7 @@ object NightClient {
 
                 if (linked && packageName != null) {
                     try {
-                        val attached = attachFlat(newBinder, packageName)
+                        val attached = attachFlat(newBinder, packageName, sid)
                         updatedDiagnostics = diagnostics.get()
                         if (attached) {
                             shouldDispatchReceived = true
@@ -315,7 +323,6 @@ object NightClient {
                         shouldDispatchDead = existingSession != null
                     }
                 } else if (linked) {
-                    val sid = nextSessionId.getAndIncrement()
                     val newSession = NightSession(
                         sessionId = sid,
                         binder = newBinder,
@@ -342,8 +349,8 @@ object NightClient {
             }
         }
 
-        if (shouldDispatchDead) {
-            failPendingExecCalls("NightService binder died")
+        for (future in retired) {
+            future.completeExceptionally(RemoteException("NightService session ended"))
         }
 
         updatedDiagnostics?.let(::dispatchDiagnostics)
@@ -448,16 +455,19 @@ object NightClient {
     }
 
     @Throws(RemoteException::class)
-    private fun attachFlat(target: IBinder, packageName: String): Boolean {
+    private fun attachFlat(target: IBinder, packageName: String, sid: Long): Boolean {
         val data = Parcel.obtain()
         val reply = Parcel.obtain()
         try {
             data.writeInterfaceToken(NightProtocol.DESCRIPTOR)
-            data.writeStrongBinder(callbackBinder)
+            data.writeStrongBinder(callbackBinder(sid))
             data.writeInt(NightProtocol.PROTOCOL_VERSION)
             data.writeString(packageName)
-            target.transact(NightProtocol.TRANSACTION_ATTACH, data, reply, 0)
+            if (!target.transact(NightProtocol.TRANSACTION_ATTACH, data, reply, 0)) {
+                throw RemoteException("Server rejected attach transaction")
+            }
             reply.readException()
+            if (reply.dataAvail() < 3 * Int.SIZE_BYTES) throw RemoteException("Incomplete attach header")
 
             val status = reply.readInt()
             val srvProtocolVersion = reply.readInt()
@@ -480,11 +490,11 @@ object NightClient {
                 return false
             }
 
+            if (reply.dataAvail() < 4 * Int.SIZE_BYTES) throw RemoteException("Incomplete attach session")
             val srvUid = reply.readInt()
             val grantState = reply.readInt()
             val caps = reply.readInt()
             val seContext = reply.readString()
-            val sid = nextSessionId.getAndIncrement()
 
             val newSession = NightSession(
                 sessionId = sid,
@@ -574,6 +584,7 @@ object NightClient {
         if (!currentBinder.pingBinder()) {
             return PackageManager.PERMISSION_DENIED
         }
+        if (session.get()?.sessionId != currentSession.sessionId) return PackageManager.PERMISSION_DENIED
         if (currentSession.permissionGranted) return PackageManager.PERMISSION_GRANTED
         val data = Parcel.obtain()
         val reply = Parcel.obtain()
@@ -585,7 +596,7 @@ object NightClient {
             val rationale = reply.readInt() != 0
             val caps = reply.readInt()
             session.updateAndGet { s ->
-                if (s?.binder === currentBinder) {
+                if (s?.sessionId == currentSession.sessionId) {
                     s.copy(
                         permissionGranted = granted,
                         shouldShowRationale = rationale,
@@ -595,7 +606,9 @@ object NightClient {
                     s
                 }
             }
-            if (granted) PackageManager.PERMISSION_GRANTED else PackageManager.PERMISSION_DENIED
+            if (granted && session.get()?.sessionId == currentSession.sessionId) {
+                PackageManager.PERMISSION_GRANTED
+            } else PackageManager.PERMISSION_DENIED
         } catch (e: RemoteException) {
             throw RuntimeException(e)
         } finally {
@@ -685,11 +698,12 @@ object NightClient {
         dir: String? = null,
         timeoutMs: Long = NightProtocol.EXEC_FAST_DEFAULT_TIMEOUT_MS
     ): CompletableFuture<ExecResult> {
-        val current = requireBinder()
         val callId = nextExecCallId.getAndIncrement()
-        val future = ExecCallFuture(callId)
-        pendingExecCalls[callId] = future
-
+        val future = synchronized(stateLock) {
+            val owner = session.get() ?: throw IllegalStateException("NightClient binder hasn't been received")
+            ExecCallFuture(callId, owner).also { pendingExecCalls[callId] = it }
+        }
+        val current = future.owner.binder
         val useFdTransport = LargeExecCodec.estimateCommandBytes(cmd, env, dir) >
             NightProtocol.EXEC_INLINE_PARCEL_THRESHOLD_BYTES
         val data = Parcel.obtain()
@@ -710,6 +724,7 @@ object NightClient {
             data.writeLong(timeoutMs)
             // Oneway binder transactions do not carry the sender PID, so include it explicitly.
             data.writeInt(Process.myPid())
+            if (pendingExecCalls[callId] !== future) return future
             val sent = current.transact(txCode, data, null, IBinder.FLAG_ONEWAY)
             if (!sent) {
                 pendingExecCalls.remove(callId)
@@ -757,8 +772,9 @@ object NightClient {
 
     @JvmStatic
     fun cancelExecAsync(callId: Long) {
-        val current = session.get()?.binder
-        if (current != null) {
+        val pending = pendingExecCalls.remove(callId) ?: return
+        val current = pending.owner.binder
+        if (session.get()?.sessionId == pending.owner.sessionId) {
             val data = Parcel.obtain()
             try {
                 data.writeInterfaceToken(NightProtocol.DESCRIPTOR)
@@ -770,8 +786,7 @@ object NightClient {
                 data.recycle()
             }
         }
-        val pending = pendingExecCalls.remove(callId)
-        if (pending != null && !pending.isDone) {
+        if (!pending.isDone) {
             pending.complete(
                 ExecResult(
                     exitCode = 137,
